@@ -1,0 +1,300 @@
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from PIL import Image
+from tqdm import tqdm
+from transformers import PreTrainedTokenizerFast, ViTFeatureExtractor, ViTModel
+
+class SelfAttentionBlock(nn.Module):
+    """
+    Transformer デコーダ内の Self-Attention ブロック．
+
+    Args:
+        hidden_dim (int): 隠れ層の次元数
+        input_length (int): 入力系列長
+        num_heads (int): Multi-Head Attention のヘッド数
+    """
+
+    def __init__(self, hidden_dim, input_length, num_heads=8):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.input_length = input_length
+        self.layer_norm_1 = nn.LayerNorm(hidden_dim)
+        self.self_attention = nn.MultiheadAttention(
+            embed_dim=hidden_dim,
+            num_heads=num_heads,
+            batch_first=True,
+        )
+        self.layer_norm_2 = nn.LayerNorm(hidden_dim)
+        self.fc_1 = nn.Linear(hidden_dim, hidden_dim)
+        self.fc_2 = nn.Linear(hidden_dim, hidden_dim)
+        self.attn_mask = torch.triu(
+            torch.ones(input_length, input_length), diagonal=1
+        ).bool()
+
+    def forward(self, x):
+        """
+        Args:
+            x (torch.Tensor): 形状 (batch_size, seq_len, hidden_dim)
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: 更新後の特徴量と Attention 重み
+        """
+        attn_mask = self.attn_mask.to(x.device)
+        z = self.layer_norm_1(x)
+        z, attn_output_weights = self.self_attention(z, z, z, attn_mask=attn_mask)
+        z = x + z
+        y = self.layer_norm_2(z)
+        y = nn.LeakyReLU()(self.fc_1(y))
+        y = self.fc_2(y)
+        y = y + z
+        return y, attn_output_weights
+
+
+class CrossAttentionBlock(nn.Module):
+    """
+    画像特徴量と文章特徴量を結合する Cross-Attention ブロック．
+
+    Args:
+        hidden_dim (int): 隠れ層の次元数
+        num_heads (int): Multi-Head Attention のヘッド数
+    """
+
+    def __init__(self, hidden_dim, num_heads=8):
+        super().__init__()
+        self.hidden_dim = hidden_dim
+        self.layer_norm_1 = nn.LayerNorm(hidden_dim)
+        self.cross_attention = nn.MultiheadAttention(
+            embed_dim=hidden_dim,
+            num_heads=num_heads,
+            batch_first=True,
+        )
+        self.layer_norm_2 = nn.LayerNorm(hidden_dim)
+        self.fc_1 = nn.Linear(hidden_dim, hidden_dim)
+        self.fc_2 = nn.Linear(hidden_dim, hidden_dim)
+        self.activation = nn.LeakyReLU()
+
+    def forward(self, x, y):
+        """
+        Args:
+            x (torch.Tensor): デコーダ入力，形状 (batch_size, seq_len, hidden_dim)
+            y (torch.Tensor): エンコーダ出力，形状 (batch_size, num_patch, hidden_dim)
+
+        Returns:
+            tuple[torch.Tensor, torch.Tensor]: 更新後の特徴量と Attention 重み
+        """
+        z = self.layer_norm_1(x)
+        z, attn_output_weights = self.cross_attention(query=z, key=y, value=y)
+        z = x + z
+        out = self.layer_norm_2(z)
+        out = self.activation(self.fc_1(out))
+        out = self.fc_2(out)
+        out = out + z
+        return out, attn_output_weights
+
+class TransformerSentenceGeneratorViTFC(nn.Module):
+    """
+    ViT エンコーダと Transformer デコーダによる文章生成モデル．
+
+    Args:
+        num_transformer_layers (int): Transformer 層数
+        num_heads (int): Attention ヘッド数
+        vocab_size (int): 語彙サイズ
+        input_length (int): 入力系列長
+        hidden_dim (int): 隠れ層次元
+        patch_dim (int): ViT パッチ特徴量次元
+    """
+
+    def __init__(
+        self,
+        num_transformer_layers,
+        num_heads,
+        vocab_size,
+        input_length,
+        hidden_dim,
+        patch_dim,
+    ):
+        super().__init__()
+        self.vit = ViTModel.from_pretrained("google/vit-base-patch16-224-in21k")
+        self.embedding = nn.Embedding(vocab_size, hidden_dim)
+        self.position_encoding = nn.Parameter(
+            torch.randn(1, input_length, hidden_dim)
+        )
+        self.fc_1 = nn.Linear(patch_dim, hidden_dim)
+        self.self_attention_blocks = nn.ModuleList([
+            SelfAttentionBlock(hidden_dim, input_length, num_heads)
+            for _ in range(num_transformer_layers)
+        ])
+        self.cross_attention_blocks = nn.ModuleList([
+            CrossAttentionBlock(hidden_dim, num_heads)
+            for _ in range(num_transformer_layers)
+        ])
+        self.fc_2 = nn.Linear(hidden_dim, vocab_size)
+
+    def forward(self, x, y):
+        """
+        Args:
+            x (torch.Tensor): トークン ID，形状 (batch_size, seq_len)
+            y (dict): ViT 前処理済み画像テンソル
+
+        Returns:
+            torch.Tensor: 形状 (batch_size, seq_len, vocab_size) のロジット
+        """
+        x = self.embedding(x)
+        x = x + self.position_encoding
+        y = self.vit(**y)
+        y = y.last_hidden_state[:, 1:, :]
+        y = self.fc_1(y)
+        for sa, ca in zip(self.self_attention_blocks, self.cross_attention_blocks):
+            x, _ = sa(x)
+            x, _ = ca(x, y)
+        return self.fc_2(x)
+
+class GUMI_T_ViTFC_Config:
+    """
+    GUMI_T_ViTFC モデルの構成情報．
+
+    Args:
+        num_transformer_layers (int): Transformer 層数
+        num_heads (int): Attention ヘッド数
+        vocab_size (int): 語彙サイズ
+        input_length (int): 入力系列長
+        hidden_dim (int): 隠れ層次元
+        patch_dim (int): ViT パッチ特徴量次元
+    """
+
+    def __init__(
+        self,
+        num_transformer_layers=5,
+        num_heads=8,
+        vocab_size=17363,
+        input_length=32,
+        hidden_dim=1024,
+        patch_dim=768,
+    ):
+        self.num_transformer_layers = num_transformer_layers
+        self.num_heads = num_heads
+        self.vocab_size = vocab_size
+        self.input_length = input_length
+        self.hidden_dim = hidden_dim
+        self.patch_dim = patch_dim
+
+
+class GUMI_T_ViTFC(nn.Module):
+    """
+    画像から大喜利文を生成する WiT モデル．
+
+    Args:
+        config (GUMI_T_ViTFC_Config): モデル構成
+        tokenizer (PreTrainedTokenizerFast | None): テキストデコード用トークナイザ
+    """
+
+    def __init__(self, config):
+        super().__init__()
+        self.config = config
+        self.input_length = config.input_length
+        self.image_preprocesser = ViTFeatureExtractor.from_pretrained(
+            "google/vit-base-patch16-224-in21k"
+        )
+        self.generator = TransformerSentenceGeneratorViTFC(
+            num_transformer_layers=config.num_transformer_layers,
+            num_heads=config.num_heads,
+            vocab_size=config.vocab_size,
+            input_length=config.input_length,
+            hidden_dim=config.hidden_dim,
+            patch_dim=config.patch_dim,
+        )
+
+    def load_tokenizer(self, tokenizer_path):
+        """
+        トークナイザを読み込み，メンバ変数に設定する．
+
+        Args:
+            tokenizer_path (str): tokenizer.json のファイルパス
+        """
+        self.tokenizer = PreTrainedTokenizerFast(tokenizer_file=tokenizer_path)
+
+    def load_weights(self, weight_path, map_location=None):
+        """
+        学習済み重みを読み込む．
+
+        Args:
+            weight_path (str): generator_best.pth 等の重みファイルパス
+            map_location (str | torch.device | None): torch.load の map_location
+        """
+        self.generator.load_state_dict(torch.load(weight_path, map_location=map_location))
+
+    def generate(self, inputs, k=5, temp=1.0):
+        """
+        Top-K サンプリングでトークン列を生成する．
+
+        Args:
+            inputs (dict): {"pixel_values": list[PIL.Image.Image]} 形式の入力
+            k (int): Top-K サンプリングの K
+            temp (float): 温度パラメータ
+
+        Returns:
+            torch.Tensor: 形状 (batch_size, seq_len) の生成トークン ID
+        """
+        device = next(self.generator.parameters()).device
+        pil_images = inputs["pixel_values"]
+        preprocessed_images = self.image_preprocesser(
+            pil_images, return_tensors="pt"
+        ).to(device)
+        gen_texts = torch.ones((len(pil_images), 1), dtype=torch.int32, device=device)
+
+        for i in tqdm(range(self.input_length - 1), leave=False):
+            tmp_texts = F.pad(
+                gen_texts, (0, self.input_length - 1 - i), value=0
+            ).to(dtype=torch.int32, device=device)
+            outputs = self.generator(tmp_texts, preprocessed_images)
+            logits = outputs[:, i, :]
+            probs = F.softmax(logits / temp, dim=-1)
+            top_k_probs, top_k_indices = torch.topk(probs, k=k, dim=-1)
+            top_k_probs = top_k_probs / top_k_probs.sum(dim=-1, keepdim=True)
+            chosen_indices = torch.multinomial(top_k_probs, 1).squeeze(-1)
+            gathered_indices = top_k_indices.gather(-1, chosen_indices.unsqueeze(-1))
+            gen_texts = torch.cat([gen_texts, gathered_indices], dim=1)
+
+        return gen_texts
+
+    def decode(self, gen_texts):
+        """
+        生成トークン ID を文字列にデコードする．
+
+        Args:
+            gen_texts (torch.Tensor): 形状 (batch_size, input_length) のトークン ID
+
+        Returns:
+            list[str]: バッチ内各サンプルのデコード済み文字列
+        """
+        decoded_texts = []
+        for token_ids in gen_texts:
+            words = []
+            for token_id in token_ids[1:]:
+                if int(token_id) in [0, 1, 2]:
+                    break
+                words.append(self.tokenizer.decode([int(token_id)]))
+            decoded_texts.append("".join(words))
+        return decoded_texts
+
+    def inference(self, image_paths, k=5, temperature=1.0):
+        """
+        画像パスのリストから大喜利文を生成する．
+
+        Args:
+            image_paths (list[str]): 画像ファイルパスのリスト
+            k (int): Top-K サンプリングの K（デフォルト: 5）
+            temperature (float): 温度パラメータ（デフォルト: 1.0）
+
+        Returns:
+            list[str]: 各画像に対応する生成された大喜利文
+        """
+        if self.tokenizer is None:
+            raise ValueError("tokenizerが設定されていません。load_tokenizer() または __init__ で設定してください。")
+
+        inputs = {
+            "pixel_values": [Image.open(path).convert("RGB") for path in image_paths]
+        }
+        gen_text_indices = self.generate(inputs, k=k, temp=temperature)
+        return self.decode(gen_text_indices)
